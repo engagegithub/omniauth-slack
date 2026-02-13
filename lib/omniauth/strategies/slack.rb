@@ -1,6 +1,4 @@
-require 'omniauth/strategies/oauth2'
-require 'uri'
-require 'rack/utils'
+require "omniauth-oauth2"
 
 module OmniAuth
   module Strategies
