@@ -1,107 +1,98 @@
-require 'omniauth/strategies/oauth2'
-require 'uri'
-require 'rack/utils'
+require "omniauth-oauth2"
 
 module OmniAuth
   module Strategies
     class Slack < OmniAuth::Strategies::OAuth2
-      option :name, 'slack'
-
-      option :authorize_options, [:scope, :team]
+      option :name, "slack"
 
       option :client_options, {
-        site: 'https://slack.com',
-        token_url: '/api/oauth.access'
+        site: "https://slack.com",
+        authorize_url: "/oauth/v2/authorize",
+        token_url: "/api/oauth.v2.access"
       }
 
-      option :auth_token_params, {
-        mode: :query,
-        param_name: 'token'
-      }
+      option :user_scope, "chat:write,channels:read,groups:read,users:read,users:read.email,usergroups:read"
 
-      # User ID is not guaranteed to be globally unique across all Slack users.
-      # The combination of user ID and team ID, on the other hand, is guaranteed
-      # to be globally unique.
-      uid { "#{user_identity['id']}-#{team_identity['id']}" }
+      def authorize_params
+        super.tap do |params|
+          params[:user_scope] = options[:user_scope]
+          params.delete(:scope)
+        end
+      end
 
-      info do
-        hash = {
-          name: user_identity['name'],
-          email: user_identity['email'],    # Requires the identity.email scope
-          image: user_identity['image_48'], # Requires the identity.avatar scope
-          team_name: team_identity['name']  # Requires the identity.team scope
-        }
+      def build_access_token
+        code = request.params["code"]
+        token_response = fetch_token(code)
 
-        unless skip_info?
-          [:first_name, :last_name, :phone].each do |key|
-            hash[key] = user_info['user'].to_h['profile'].to_h[key.to_s]
-          end
+        unless token_response["ok"]
+          raise CallbackError.new(token_response["error"] || "slack_oauth_error")
         end
 
-        hash
+        @slack_token_response = token_response
+        user_data = token_response["authed_user"]
+
+        ::OAuth2::AccessToken.new(client, user_data["access_token"])
+      end
+
+      uid { slack_token_response.dig("authed_user", "id") }
+
+      info do
+        {
+          name: slack_user.dig("profile", "real_name_normalized") || slack_user.dig("real_name"),
+          email: slack_user.dig("profile", "email"),
+          image: slack_user.dig("profile", "image_192"),
+          team_id: slack_token_response.dig("team", "id"),
+          team_name: slack_token_response.dig("team", "name")
+        }
       end
 
       extra do
         {
-          raw_info: {
-            team_identity: team_identity,  # Requires identify:basic scope
-            user_identity: user_identity,  # Requires identify:basic scope
-            user_info: user_info,         # Requires the users:read scope
-            team_info: team_info,         # Requires the team:read scope
-            web_hook_info: web_hook_info,
-            bot_info: bot_info
-          }
+          raw_info: slack_user,
+          team: slack_token_response&.slice("team", "enterprise")
         }
       end
 
-      def authorize_params
-        super.tap do |params|
-          %w[scope team].each do |v|
-            if request.params[v]
-              params[v.to_sym] = request.params[v]
-            end
-          end
-        end
-      end
-
-      def identity
-        @identity ||= access_token.get('/api/users.identity').parsed
-      end
-
-      def user_identity
-        @user_identity ||= identity['user'].to_h
-      end
-
-      def team_identity
-        @team_identity ||= identity['team'].to_h
-      end
-
-      def user_info
-        url = URI.parse('/api/users.info')
-        url.query = Rack::Utils.build_query(user: user_identity['id'])
-        url = url.to_s
-
-        @user_info ||= access_token.get(url).parsed
-      end
-
-      def team_info
-        @team_info ||= access_token.get('/api/team.info').parsed
-      end
-
-      def web_hook_info
-        return {} unless access_token.params.key? 'incoming_webhook'
-        access_token.params['incoming_webhook']
-      end
-
-      def bot_info
-        return {} unless access_token.params.key? 'bot'
-        access_token.params['bot']
+      def callback_url
+        full_host + callback_path
       end
 
       private
 
-      def callback_url
-        full_host + script_name + callback_path
+      def slack_token_response
+        @slack_token_response || {}
+      end
+
+      def slack_user
+        @slack_user ||= fetch_user_info
+      end
+
+      def fetch_token(code)
+        uri = URI("https://slack.com/api/oauth.v2.access")
+        response = Net::HTTP.post_form(uri, {
+          code: code,
+          client_id: options.client_id,
+          client_secret: options.client_secret,
+          redirect_uri: callback_url
+        })
+        JSON.parse(response.body)
+      end
+
+      def fetch_user_info
+        return {} unless access_token&.token
+
+        uri = URI("https://slack.com/api/users.info")
+        uri.query = URI.encode_www_form(user: uid)
+
+        request = Net::HTTP::Get.new(uri)
+        request["Authorization"] = "Bearer #{access_token.token}"
+
+        http = Net::HTTP.new(uri.host, uri.port)
+        http.use_ssl = true
+        response = http.request(request)
+        result = JSON.parse(response.body)
+
+        result["ok"] ? result["user"] : {}
       end
     end
   end
